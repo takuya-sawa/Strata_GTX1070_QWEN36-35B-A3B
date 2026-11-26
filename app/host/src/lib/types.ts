@@ -269,6 +269,7 @@ export interface MonitorSample {
 }
 
 export interface MonitorState {
+  engine?: { running?: boolean; modelId?: string | null; metricsSource?: string };
   telemetry?: { throughput: string; thermals: string; memory: string; system?:string; context?: string; ttftMs?: number | null };
   phase: 'idle' | 'reading' | 'thinking' | 'generating' | 'loading' | 'error';
   phaseLabel: string;

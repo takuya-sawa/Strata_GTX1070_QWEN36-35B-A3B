@@ -1,0 +1,62 @@
+diff --git a/include/strata/artifact/gguf_reader.hpp b/include/strata/artifact/gguf_reader.hpp
+index 5800fe9..91b092e 100644
+--- a/include/strata/artifact/gguf_reader.hpp
++++ b/include/strata/artifact/gguf_reader.hpp
+@@ -649,7 +649,7 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
+         "qwen35moe.expert_count", "qwen35moe.expert_used_count", "qwen35moe.expert_feed_forward_length",
+         "qwen35moe.expert_shared_feed_forward_length", "qwen35moe.ssm.conv_kernel", "qwen35moe.ssm.state_size",
+         "qwen35moe.ssm.group_count", "qwen35moe.ssm.time_step_rank", "qwen35moe.ssm.inner_size",
+-        "qwen35moe.full_attention_interval", "qwen35moe.nextn_predict_layers",
++        "qwen35moe.full_attention_interval",
+     };
+     for (const char* k : keys) {
+         const MetaValue* v = g.get(k);
+@@ -657,8 +657,12 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
+         if (!v->is_num()) return std::string(k) + " is not a number";
+     }
+     const MetaValue* nl = g.get("qwen35moe.block_count");
+-    const MetaValue* mtp = g.get("qwen35moe.nextn_predict_layers");
+-    if (mtp->u >= nl->u) return "qwen35moe.nextn_predict_layers is not smaller than qwen35moe.block_count";
++    // nextn_predict_layers is optional: a file without an MTP block (block_count 40) is a trunk-only model and
++    // ModelGeometry::n_mtp_layers stays 0, which the engine handles as "no MTP block"
++    if (const MetaValue* mtp = g.get("qwen35moe.nextn_predict_layers")) {
++        if (!mtp->is_num()) return std::string("qwen35moe.nextn_predict_layers is not a number");
++        if (mtp->u >= nl->u) return "qwen35moe.nextn_predict_layers is not smaller than qwen35moe.block_count";
++    }
+     if (g.get("qwen35moe.full_attention_interval")->u < 2)
+         return "qwen35moe.full_attention_interval must be at least 2 (the GDN / attention pattern)";
+     return {};
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index 3053183..307b898 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -851,10 +851,12 @@ STRATA_TQP_FMT(149)
+ #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+ #endif
+ // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
++// IQ3_S / IQ2_S downs: the Unsloth / bartowski IQ2_XXS-gate/up tiers ship these (Fmt<21> / Fmt<22> already exist
++// for the gate/up role, so this adds a kernel instance per down role and nothing else)
+ #ifdef STRATA_Q6K_EXPERTS
+-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(21) X(22) X(7) X(6) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
+ #else
+-#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(20) X(23) X(42) X(21) X(22) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
+ #endif
+ #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
+diff --git a/src/kernels/native_grouped_parity.cpp b/src/kernels/native_grouped_parity.cpp
+index ec83e32..af9df20 100644
+--- a/src/kernels/native_grouped_parity.cpp
++++ b/src/kernels/native_grouped_parity.cpp
+@@ -404,7 +404,9 @@ int main(int argc, char** argv) {
+                    14,
+ #endif
+                    8})        // STRATA_GU_FMTS
+-        for (int dt : {20, 23, 42, 7, 8, 6}) check(gu, dt, 512, 256, s, rng);   // STRATA_D_FMTS (6 = Q5_0: UD-IQ4_XS / Q3_K_XL); IQ4_XS: n_ff % 256
++        for (int dt : {20, 23, 42, 21, 22, 7, 8, 6}) check(gu, dt, 512, 256, s, rng);   // STRATA_D_FMTS (6 = Q5_0: UD-IQ4_XS / Q3_K_XL); IQ4_XS: n_ff % 256
++    // the Qwen3.6-35B-A3B (N 2048, FF 512) IQ2_XXS gate/up + IQ2_S / IQ3_S downs: the Unsloth UD-IQ2_XXS tier
++    for (int dt : {22, 21}) check(16, dt, 2048, 512, s, rng);
+     check(42, 42, 2560, 640, s, rng);
+     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
+     // round 0214: every expert type pair of the new Unsloth Qwen3.8-Flash-Next sets at the model's 2560 x 640

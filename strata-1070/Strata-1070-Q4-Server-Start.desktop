@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Strata 1070 Q4 KV Server + WebUI 起動
+Comment=GTX 1070 向け Qwen3.6-35B-A3B と本家 Strata WebUI を起動
+Exec=gnome-terminal -- /usr/bin/env STRATA_1070_KV_CACHE=q4 /home/owner/llama.cpp/strata-1070/start-strata-1070-webui.sh
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;

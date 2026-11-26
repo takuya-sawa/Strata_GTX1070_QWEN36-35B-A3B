@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=1070FAN Control
+Comment=GTX 1070 のファンカーブを制御
+Exec=/usr/bin/python3 /home/owner/llama.cpp/strata-1070/fan_control_app.py
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;

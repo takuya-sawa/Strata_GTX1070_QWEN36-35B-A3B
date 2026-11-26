@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Strata 1070 Server 停止
+Comment=Strata Qwen3.6-35B-A3B サーバーと strata-q36 エンジンを停止して GPU を解放
+Exec=gnome-terminal -- /home/owner/llama.cpp/strata-1070/stop-strata-1070-server.sh
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;

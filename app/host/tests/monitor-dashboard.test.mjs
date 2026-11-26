@@ -94,6 +94,18 @@ test('original requests, cache, progress, hardware and MCP facts are translated 
   assert.equal(mapped.generation.total,600);assert.equal(mapped.history[0].gpuTempC,null);
   assert.equal(mapped.mcp.servers[0].state,'ready');assert.equal(mapped.mcp.servers[0].tools[0].name,'read_file');
 });
+test('external Strata metrics mark the model loaded without inventing GPU sensors',()=>{
+  const raw={engine:{model:'qwen36',max_context:94208},live:{state:'idle'},hardware:{},history:{},requests:[],totals:{requests:0}};
+  const fallback={context:{maxTokens:32768},hardware:{gpus:[],gpuLoad:null,ramUsedGb:null,ramTotalGb:16,vramTotalGb:8,cpuLoad:null},history:[],totals:{},telemetry:{},engine:{status:'stopped',running:false}};
+  const mapped=originalDashboard(raw,{gpus:[gpu('1070')]},fallback);
+  assert.equal(mapped.engine.running,true);
+  assert.equal(mapped.engine.modelId,'qwen36');
+  assert.equal(mapped.engine.metricsSource,'engine');
+  assert.equal(mapped.hardware.gpuLoad,null);
+  assert.equal(mapped.hardware.gpuTempC,null);
+  assert.equal(mapped.telemetry.thermals,'none');
+  assert.equal(mapped.telemetry.memory,'none');
+});
 
 test('All GPUs: a card with no temperature sensor is left out and the card that reports is named (#3727 follow-up)',()=>{
   const devices=[{...gpu('nv',0),name:'NVIDIA GeForce RTX 5070'},{...gpu('igpu',1),name:'AMD Radeon(TM) Graphics',vramGb:0.4}];

@@ -10,9 +10,15 @@ import { state as servingState } from './serving.mjs';
 import { originalDashboard } from './monitor-dashboard.mjs';
 import { get as getStore } from './store.mjs';
 import * as supervisor from './supervisor.mjs';
+import { currentBackend } from './inference.mjs';
 import { clamp, round } from './util.mjs';
 
 const HISTORY = 60;
+let externalDashboard = null;
+let externalDashboardAt = 0;
+let externalMetricsPending = false;
+let externalMetricsError = null;
+let externalMetricsErrorLogged = null;
 
 const state = {
   phase: 'idle',
@@ -105,6 +111,40 @@ function hardwareSnapshot() {
   };
 }
 
+function sampleExternalDashboard() {
+  const backend = currentBackend();
+  if (supervisor.isRunning() || backend?.kind !== 'strata' || !backend.baseUrl) {
+    externalDashboard = null;
+    externalDashboardAt = 0;
+    externalMetricsError = null;
+    externalMetricsErrorLogged = null;
+    return;
+  }
+  if (externalMetricsPending) return;
+  externalMetricsPending = true;
+  const root = backend.baseUrl.replace(/\/v1\/?$/, '');
+  void fetch(`${root}/metrics`, { signal: AbortSignal.timeout(900) })
+    .then(async response => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      if (!data || typeof data !== 'object' || !data.engine || !data.live) throw new Error('invalid metrics response');
+      externalDashboard = data;
+      externalDashboardAt = Date.now();
+      externalMetricsError = null;
+      externalMetricsErrorLogged = null;
+    })
+    .catch(error => {
+      externalDashboard = null;
+      externalDashboardAt = 0;
+      externalMetricsError = error?.message ?? String(error);
+      if (externalMetricsErrorLogged !== externalMetricsError) {
+        console.warn(`[monitor] Could not read Strata engine metrics: ${externalMetricsError}`);
+        externalMetricsErrorLogged = externalMetricsError;
+      }
+    })
+    .finally(() => { externalMetricsPending = false; });
+}
+
 export function init(hub, hardware) {
   hubRef = hub;
   hwCache = hardware;
@@ -128,6 +168,7 @@ function approach(current, target, factor = 0.22) {
 }
 
 function tick() {
+  sampleExternalDashboard();
   const pace=sensorPace({live:supervisor.status().running||!!liveProbe(),watchedUntil});
   if(!sensorsPending&&Date.now()-sensorsAt>=pace.intervalMs){
     sensorsPending=true;sensorsAt=Date.now();
@@ -250,7 +291,27 @@ export function snapshot() {
       logCount: engine.logCount,
     },
   };
-  return engine.running&&engineMetrics.source==='engine'&&engineMetrics.dashboard?originalDashboard(engineMetrics.dashboard,cachedHardware()??hwCache,result):result;
+  if (engine.running&&engineMetrics.source==='engine'&&engineMetrics.dashboard) {
+    return originalDashboard(engineMetrics.dashboard,cachedHardware()??hwCache,result);
+  }
+  const backend = currentBackend();
+  if (!engine.running && backend?.kind === 'strata') {
+    if (externalDashboard && Date.now() - externalDashboardAt <= 4000) {
+      return originalDashboard(externalDashboard,cachedHardware()??hwCache,result);
+    }
+    return {
+      ...result,
+      engine: {
+        ...result.engine,
+        status: backend.loaded ? 'running' : 'unloaded',
+        running: backend.loaded === true,
+        modelId: backend.modelId,
+        metricsSource: externalMetricsError ? 'unavailable' : 'engine',
+        metricsError: externalMetricsError,
+      },
+    };
+  }
+  return result;
 }
 
 export function setContextMax(max) {

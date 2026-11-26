@@ -25,6 +25,11 @@ export function originalDashboard(raw, hardware, fallback) {
   const maximum=engine.max_context??fallback.context.maxTokens;
   const sampleCount=Math.max(0,...Object.values(history).filter(Array.isArray).map(v=>v.length));
   const samples=Array.from({length:sampleCount},(_,i)=>({t:Date.now()-(sampleCount-1-i)*1000,outputTps:history.tok_s?.[i]??null,promptTps:history.prefill_tok_s_mean?.[i]??null,gpuLoad:history.gpu_util?.[i]??null,vramUsedGb:gb(history.gpu_mem_used?.[i]),gpuTempC:history.gpu_temp?.[i]??null,powerW:history.gpu_power?.[i]??null,pcieRxMbs:history.gpu_pcie_rx_mb?.[i]??null,cpuLoad:history.cpu?.[i]??null,ramUsedGb:gb(history.ram_used?.[i]),diskReadGbs:finite(history.disk_read_mb?.[i])?history.disk_read_mb[i]/1024:null}));
+  const hostGpus=fallback.hardware?.gpus??[];
+  const engineMemory=finite(hw.gpu_mem_used)||finite(hw.ram_used);
+  const engineThermals=finite(hw.gpu_temp);
+  const hostMemory=finite(fallback.hardware?.ramUsedGb)||hostGpus.some(g=>finite(g.memoryUsedGb));
+  const hostThermals=hostGpus.some(g=>finite(g.temperatureC));
   const maxPct=(used,total)=>total?Math.min(100,used/total*100):0;
   const requests=(raw.requests??[]).map((r,i)=>({id:r.id??`engine-${r.time}-${i}`,at:new Date(r.time*1000).toISOString(),client:'Local engine',endpoint:'/chat/completions',state:r.finish==='error'?'error':'done',tokensIn:r.prompt_tokens??null,tokensOut:r.output_tokens??null,cachedTokens:r.reused??null,tps:r.decode_tok_s??null,promptTps:r.prompt_ms>0?Math.max(0,(r.prompt_tokens??0)-(r.reused??0))/(r.prompt_ms/1000):null,hitRate:r.hit_rate??null,pcieShare:r.pcie_share??null,durationMs:finite(r.duration_s)?r.duration_s*1000:0,finishReason:r.finish??null,usageSource:'reported',model:engine.model}));
   return {
@@ -38,6 +43,7 @@ export function originalDashboard(raw, hardware, fallback) {
     totals:totals?{...fallback.totals,requests:totals.requests??0,tokensIn:totals.prompt_tokens??0,tokensOut:totals.output_tokens??0,cachedTokens:totals.reused??0,uncachedTokens:(totals.prompt_tokens??0)-(totals.reused??0),promptMs:totals.prompt_ms,decodeMs:totals.decode_ms,since:totals.since?new Date(totals.since*1000).toISOString():fallback.totals.since}:fallback.totals,
     conversationCache:cache?{source:'engine',enabled:cache.enabled,parked:cache.parked,slots:cache.slots,memoryGb:gb(cache.bytes),budgetGb:finite(cache.budget_mib)?cache.budget_mib/1024:null,parks:cache.parks,restores:cache.restores,evictions:cache.evictions,lastEvent:cache.last_event,lastAt:cache.last_at,lastTokens:cache.last_tokens,requests:cache.requests,requestsReused:cache.requests_reused,lastPrompt:cache.last_prompt,lastReused:cache.last_reused}:fallback.conversationCache,
     mcp:raw.mcp?{tools:raw.mcp.tools,servers:(raw.mcp.servers??[]).map(server=>({name:server.name,state:server.status,transport:server.transport,info:server.info,error:server.error,tools:(server.tools??[]).map(tool=>({name:tool.tool??tool.name,description:tool.description}))}))}:undefined,
-    telemetry:{...fallback.telemetry,throughput:'engine',context:'reported',memory:'engine',thermals:'engine'},
+    telemetry:{...fallback.telemetry,throughput:'engine',context:'reported',memory:engineMemory?'engine':hostMemory?'sensor':'none',thermals:engineThermals?'engine':hostThermals?'sensor':'none'},
+    engine:{...fallback.engine,status:live.state==='unloaded'?'unloaded':'running',running:live.state!=='unloaded',modelId:engine.model,metricsSource:'engine'},
   };
 }

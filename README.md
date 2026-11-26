@@ -1,3 +1,44 @@
+> [!NOTE]
+> **This is a GTX 1070 / Qwen3.6-35B-A3B build of [Niko1221/Strata](https://github.com/Niko1221/Strata),
+> not the upstream project.** 本家 v0.2.22 を基に、GTX 1070 の実機向け対応と
+> Qwen サーバー・WebUI 連携を追加しています。詳細は [GTX 1070 日本語ガイド](strata-1070/README.ja.md)。
+>
+> Tested: GTX 1070 8 GB, 16 GB RAM, CUDA 12.4, Qwen3.6-35B-A3B UD-IQ2_XXS,
+> Q4 KV cache, 94,208-token context. The GGUF model is not included.
+
+## GTX 1070: build and run
+
+The included launchers currently use the machine-specific paths under
+`/home/owner/llama.cpp`. On other machines, adjust those paths in the scripts and
+desktop files before running them. The steps below use the tested paths:
+
+```bash
+mkdir -p /home/owner/llama.cpp
+cd /home/owner/llama.cpp
+git clone https://github.com/takuya-sawa/Strata_GTX1070_QWEN36-35B-A3B.git strata-src
+cp -a strata-src/strata-1070 ./strata-1070
+
+cmake -S strata-src/engine -B strata-src/engine/build-1070 -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_EXPERIMENTAL_SM60=ON \
+  -DSTRATA_Q6K_EXPERTS=ON -DCMAKE_CUDA_ARCHITECTURES=61 \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.4/bin/nvcc
+cmake --build strata-src/engine/build-1070 --target strata-q36 -j6
+
+# Download the model separately to /home/owner/llama.cpp/models/ (see the guide).
+cd strata-1070
+./setup-strata-1070-webui.sh
+./start-strata-1070-webui.sh
+```
+
+Requires Linux x86_64, NVIDIA driver, CUDA toolkit, CMake, Python 3 and Python
+`jinja2`. The WebUI is at http://127.0.0.1:8792/. Use
+`./stop-strata-1070-server.sh` to stop it. Do not copy over an existing
+`strata-1070` directory without reviewing its contents.
+
+The API listens on `0.0.0.0:8081` **without authentication**: use a trusted
+network or change the launcher's `--host` to `127.0.0.1`. The WebUI listens on
+loopback only. The original upstream documentation follows.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
