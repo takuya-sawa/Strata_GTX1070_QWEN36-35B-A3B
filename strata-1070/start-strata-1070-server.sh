@@ -4,6 +4,8 @@ set -u
 DIR="/home/owner/llama.cpp/strata-1070"
 EXE="/home/owner/llama.cpp/strata-src/engine/build-1070/strata-q36"
 MODEL="/home/owner/llama.cpp/models/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf"
+VISION_EXE="/home/owner/llama.cpp/strata-src/terminal/build-vision-1070/bin/strata-vision"
+MMPROJ="/home/owner/llama.cpp/models/Qwen3.6-mmproj-F16.gguf"
 PORT=8081
 PIDFILE="$DIR/strata-1070.pid"
 HTTP_LOG="/tmp/q36-http.log"
@@ -39,6 +41,11 @@ if [[ ! -f "$MODEL" ]]; then
     exit 1
 fi
 
+if [[ ! -x "$VISION_EXE" || ! -f "$MMPROJ" ]]; then
+    echo "[ERROR] 画像リーダーまたは画像エンコーダーが見つかりません: $VISION_EXE, $MMPROJ"
+    exit 1
+fi
+
 if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
     SERVER_PID="$(cat "$PIDFILE")"
     echo "[INFO] すでに起動しています (PID $SERVER_PID)。"
@@ -65,6 +72,8 @@ nohup python3 "$DIR/q36_openai_server.py" \
     --ctx 94208 \
     --chunk 1024 \
     --cpu-threads 3 \
+    --vision-exe "$VISION_EXE" \
+    --mmproj "$MMPROJ" \
     --engine-arg="--kv=$KV_ARG" \
     > "$HTTP_LOG" 2>&1 &
 

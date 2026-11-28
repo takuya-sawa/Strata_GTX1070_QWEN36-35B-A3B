@@ -14,6 +14,7 @@ Strata の最新エンジンを、コミュニティ向けの実験ビルドと�
 | VRAM 配置 | experts の一部を VRAM、全 experts を pinned host memory に配置。配置量はコンテキストと VRAM 空き容量により変動 |
 | CPU pool | hybrid experts の残りを 4 スレッド (pool 3 + host 1) で処理 |
 | KV キャッシュ | 最新エンジンの回転付き Q4 (`--kv fp4`)。`STRATA_1070_KV_CACHE=f32` で FP32 に戻せます |
+| 画像入力 | CPU の `strata-vision` と Qwen3.6 用 `Qwen3.6-mmproj-F16.gguf` (画像あたり最大 300 トークン) |
 
 ポート **8081** は Gemma 4 26B の llama-server (8080) と衝突しません。
 ただし同じ GPU 上で 2 つのサーバを同時に動かさないでください (起動中は VRAM 約 7.5 GB を使います)。
@@ -108,6 +109,10 @@ Q4 の KV は 0.56 GiB、VRAM 常駐 experts は各層 74 個でした。
 
 - `POST /v1/chat/completions` (ストリーム / 非ストリーム)、`POST /v1/completions`、`GET /v1/models`、`GET /v1/status`、`GET /metrics`、`GET /health`
 - `POST /v1/messages` (Anthropic 形式、VS Code の `apiType: "messages"` 用。ストリームは SSE)
+- 画像は Anthropic の base64 ブロック、または OpenAI の base64 data URL で送れます。
+  画像 URL やローカルファイルパスは受け付けません。1 画像の上限は 32 MiB です。
+  画像処理は CPU を使い、画像エンコーダーをメモリに常駐させます。
+  `/v1/status` の `vision.available` でリーダーの稼働を確認できます。
 - **思考モードは既定で OFF** (`<think></think>` を空にして直接回答します)。
   思考させたいときだけ `enable_thinking: true` を送ってください
   (OpenAI 形式では `chat_template_kwargs`、Anthropic 形式ではトップレベル)。
@@ -133,6 +138,7 @@ VS Code のチャットでモデルピッカーから **(1070)Qwen3.6-35B-A3B IQ
 既定モデルを 1070 に切り替える場合は `~/.config/Code/User/settings.json` の
 `chat.defaultModel` を、登録したモデルの識別子に変更してください。
 ツール呼び出し (`toolCalling`) はこのフロントエンドでは未対応なので `false` です。
+画像を添付するには、モデル設定で `vision: true` にしてください。
 モデル設定の `maxInputTokens` は 93176、`maxOutputTokens` は 1024 に設定します
 (コンテキスト 94208 のうち 8 トークンはサーバー側の余裕分)。
 別 PC から使う場合は、その PC の VS Code 側のモデル設定も更新してください。
@@ -147,6 +153,15 @@ VS Code のチャットでモデルピッカーから **(1070)Qwen3.6-35B-A3B IQ
 `patches/sm61-iq2-down.patch` は旧版用の記録で、現在のソースには適用しません。
 このリリースにはQwen3.6エンジン、SM_61向けの実験ビルド設定、回転付きQ4 KVキャッシュが含まれます。
 以前のローカルQ4パッチは適用せず、最新版の `--kv fp4` を使用します。
+画像リーダーのビルドには次を使用します。Qwen3.6 用の `mmproj-F16.gguf` は
+`models/Qwen3.6-mmproj-F16.gguf` に置いてください。
+
+```bash
+cd /home/owner/llama.cpp/strata-src
+cmake -S terminal/tools/vision -B terminal/build-vision-1070 \
+      -DCMAKE_BUILD_TYPE=Release -DSTRATA_VISION_CUDA=OFF -DSTRATA_PORTABLE=OFF
+cmake --build terminal/build-vision-1070 --target strata-vision -j2
+```
 
 ```bash
 cd /home/owner/llama.cpp/strata-src

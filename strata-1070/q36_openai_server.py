@@ -17,23 +17,32 @@ Requests are serialized: one engine, one slot at a time (the engine's own --batc
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from collections import deque
+import contextlib
 import json
 import pathlib
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SRC = pathlib.Path("/home/owner/llama.cpp/strata-src")
 sys.path.insert(0, str(SRC / "terminal/tools"))
+sys.path.insert(0, str(SRC / "terminal"))
 
 import jinja2                                     # noqa: E402
 from gguf_reader import GGUFFile                  # noqa: E402
 from strata_tokenizer import Tokenizer            # noqa: E402
+from serve.server import Vision                   # noqa: E402
 
 STOP_MARKERS = ("<|im_end|>", "<|endoftext|>")
+VISION_MARKERS = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|video_pad|>")
+MAX_IMAGE_BYTES = 32 << 20
 
 
 class Engine:
@@ -101,7 +110,7 @@ class Engine:
                 continue
             return l
 
-    def generate(self, ids, max_new, keys, on_token):
+    def generate(self, ids, max_new, keys, on_token, pictures=None):
         with self.lock:
             if not self.alive():                       # a previous crash: load the weights again
                 self.died += 1
@@ -117,40 +126,49 @@ class Engine:
                     "prompt_tokens": len(ids), "max_tokens": max_new, "generated": 0,
                     "first_token": None,
                 }
-            head = "GEN %d" % max_new
+            head = "%s %d" % ("GENI" if pictures else "GEN", max_new)
             if keys:
                 head += " " + " ".join("%s=%s" % (k, v) for k, v in keys.items())
             out, finish, stats = [], "length", {}
             try:
-                self.p.stdin.write("%s %s\n" % (head, ",".join(map(str, ids))))
-                self.p.stdin.flush()
-                while True:
-                    l = self._line()
-                    if l is None:
-                        rc = self.p.poll()
-                        raise RuntimeError("the engine died mid-request (exit %s, see %s)" % (rc, self.log_path))
-                    if l.startswith("T "):
-                        t = int(l.split()[1])
-                        out.append(t)
-                        with self.metrics_lock:
-                            if self.live:
-                                self.live["state"] = "generating"
-                                self.live["generated"] = len(out)
-                                if self.live["first_token"] is None:
-                                    self.live["first_token"] = time.perf_counter()
-                        if on_token:
-                            on_token(t)
-                    elif l.startswith("PP "):
-                        stats["pp"] = l
-                    elif l.startswith("DONE"):
-                        # DONE <produced> <prompt_ids> <prompt_ms> <gen_ms> <stop|length|cancel> ...
-                        f = l.split()
-                        finish = f[5] if len(f) > 5 else "stop"
-                        stats["prompt_ms"] = f[3] if len(f) > 3 else "0"
-                        stats["gen_ms"] = f[4] if len(f) > 4 else "0"
-                        break
-                    elif l.startswith("ERR"):
-                        raise RuntimeError("engine: " + l)
+                temporary = tempfile.NamedTemporaryFile(prefix="q36-images-", suffix=".sve", dir="/tmp") \
+                    if pictures else contextlib.nullcontext(None)
+                with temporary as emb:
+                    if pictures:
+                        blobs, image_keys = pictures
+                        for blob in blobs:
+                            emb.write(blob)
+                        emb.flush()
+                        head += " img_keys=%s %s" % (",".join(image_keys), emb.name)
+                    self.p.stdin.write("%s %s\n" % (head, ",".join(map(str, ids))))
+                    self.p.stdin.flush()
+                    while True:
+                        l = self._line()
+                        if l is None:
+                            rc = self.p.poll()
+                            raise RuntimeError("the engine died mid-request (exit %s, see %s)" % (rc, self.log_path))
+                        if l.startswith("T "):
+                            t = int(l.split()[1])
+                            out.append(t)
+                            with self.metrics_lock:
+                                if self.live:
+                                    self.live["state"] = "generating"
+                                    self.live["generated"] = len(out)
+                                    if self.live["first_token"] is None:
+                                        self.live["first_token"] = time.perf_counter()
+                            if on_token:
+                                on_token(t)
+                        elif l.startswith("PP "):
+                            stats["pp"] = l
+                        elif l.startswith("DONE"):
+                            # DONE <produced> <prompt_ids> <prompt_ms> <gen_ms> <stop|length|cancel> ...
+                            f = l.split()
+                            finish = f[5] if len(f) > 5 else "stop"
+                            stats["prompt_ms"] = f[3] if len(f) > 3 else "0"
+                            stats["gen_ms"] = f[4] if len(f) > 4 else "0"
+                            break
+                        elif l.startswith("ERR"):
+                            raise RuntimeError("engine: " + l)
             except Exception:
                 finish = "error"
                 raise
@@ -206,7 +224,7 @@ class Engine:
             "context": {"native": ctx, "max_positions": ctx},
             "concurrency": {"serving": 1, "requested": 1},
             "dialects": ["/v1/chat/completions", "/v1/completions", "/v1/messages"],
-            "vision": {"enabled": False, "available": False, "error": None},
+            "vision": {"enabled": VISION is not None, "available": bool(VISION and VISION.alive()), "error": None},
             "activity": {
                 "requests": totals["requests"] + in_flight,
                 "in_flight": in_flight,
@@ -241,7 +259,7 @@ class Engine:
         return {
             "engine": {
                 **self.info, "model": CHAT.name, "max_context": CHAT.ctx,
-                "images": False, "gen": self.generation,
+                "images": bool(VISION and VISION.alive()), "gen": self.generation,
             },
             "live": live,
             "requests": requests[:12],
@@ -303,6 +321,83 @@ class Chat:
 CFG = argparse.Namespace()
 ENGINE = None
 CHAT = None
+VISION = None
+
+
+def _image_bytes(part):
+    if part.get("type") == "image":
+        source = part.get("source")
+        if not isinstance(source, dict) or source.get("type") != "base64":
+            raise ValueError("images must use a base64 source")
+        data = source.get("data")
+    else:
+        source = part.get("image_url")
+        if isinstance(source, dict):
+            source = source.get("url")
+        if not isinstance(source, str) or not source.startswith("data:") or ";base64," not in source:
+            raise ValueError("images must use a base64 data URL")
+        data = source.split(";base64,", 1)[1]
+    if not isinstance(data, str) or len(data) > ((MAX_IMAGE_BYTES + 2) // 3) * 4:
+        raise ValueError("image data is missing or exceeds 32 MiB")
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("image data is not valid base64") from None
+    if not decoded or len(decoded) > MAX_IMAGE_BYTES:
+        raise ValueError("image data is empty or exceeds 32 MiB")
+    return decoded
+
+
+def _prompt_with_pictures(messages, thinking):
+    normalized, images, text_parts = [], [], []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str):
+            text_parts.append(content)
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if not isinstance(part, dict):
+                    raise ValueError("content blocks must be objects")
+                kind = part.get("type")
+                if kind == "text":
+                    text = part.get("text", "")
+                    if not isinstance(text, str):
+                        raise ValueError("content text must be a string")
+                    text_parts.append(text)
+                    parts.append({"type": "text", "text": text})
+                elif kind in ("image", "image_url", "input_image"):
+                    images.append(_image_bytes(part))
+                    parts.append({"type": "image"})
+            content = parts if any(p["type"] == "image" for p in parts) else "".join(p["text"] for p in parts)
+        else:
+            raise ValueError("message content must be a string or an array")
+        normalized.append({**message, "content": content})
+    if images and any(marker in text for text in text_parts for marker in VISION_MARKERS):
+        raise ValueError("image requests cannot contain literal vision markers")
+    _, ids = CHAT.prompt_ids(normalized, thinking)
+    if not images:
+        return ids, None
+    if VISION is None or not VISION.alive():
+        raise ValueError("the image reader is not available")
+    with VISION.batch():
+        encoded = VISION.encode_all(images)
+        blobs = [path.read_bytes() for path, _ in encoded]
+        keys = [path.stem[:16] for path, _ in encoded]
+    pad = CHAT.tok.encode("<|image_pad|>", parse_special=True)[0]
+    start = CHAT.tok.encode("<|vision_start|>", parse_special=True)[0]
+    expanded, index = [], 0
+    for pos, token in enumerate(ids):
+        if token == pad and pos and ids[pos - 1] == start:
+            if index >= len(encoded):
+                raise ValueError("the prompt and images do not match")
+            expanded.extend([pad] * encoded[index][1])
+            index += 1
+        else:
+            expanded.append(token)
+    if index != len(encoded):
+        raise ValueError("the prompt and images do not match")
+    return expanded, (blobs, keys)
 
 
 def sampling_keys(body):
@@ -346,22 +441,22 @@ def handle_chat(body, stream):
         max_new = max(1, body["max_completion_tokens"])
     else:
         max_new = 512
-    _, ids = CHAT.prompt_ids(msgs, _thinking_flag(body))
+    ids, pictures = _prompt_with_pictures(msgs, _thinking_flag(body))
     max_new = min(max_new, _room(len(ids)))
     keys = sampling_keys(body)
 
     if not stream:
-        out, finish, _ = ENGINE.generate(ids, max_new, keys, None)
+        out, finish, _ = ENGINE.generate(ids, max_new, keys, None, pictures)
         return {"id": "chatcmpl-%d" % int(time.time() * 1000), "object": "chat.completion",
                 "created": int(time.time()), "model": CHAT.name,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": CHAT.decode(out)},
                              "finish_reason": finish}],
                 "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out),
                           "total_tokens": len(ids) + len(out)}}
-    return _stream_chat(ids, max_new, keys)
+    return _stream_chat(ids, max_new, keys, pictures)
 
 
-def _stream_chat(ids, max_new, keys):
+def _stream_chat(ids, max_new, keys, pictures=None):
     cid, created = "chatcmpl-%d" % int(time.time() * 1000), int(time.time())
 
     def event(content, finish=None):
@@ -381,7 +476,7 @@ def _stream_chat(ids, max_new, keys):
 
     def worker():
         try:
-            box.append(ENGINE.generate(ids, max_new, keys, on_token) + (None,))
+            box.append(ENGINE.generate(ids, max_new, keys, on_token, pictures) + (None,))
         except Exception as e:                                  # noqa: BLE001
             box.append((None, None, None, e))
 
@@ -410,34 +505,33 @@ def _messages_prompt(body):
     if isinstance(sysp, str) and sysp:
         msgs.append({"role": "system", "content": sysp})
     elif isinstance(sysp, list):
+        if any(isinstance(b, dict) and b.get("type") in ("image", "image_url", "input_image") for b in sysp):
+            raise ValueError("images in the system prompt are not supported")
         msgs.append({"role": "system", "content": "".join(b.get("text", "") for b in sysp if isinstance(b, dict))})
     for m in body.get("messages") or []:
-        c = m.get("content")
-        if isinstance(c, list):                      # content blocks: take the text ones
-            c = "".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
-        msgs.append({"role": m.get("role", "user"), "content": c or ""})
+        msgs.append({"role": m.get("role", "user"), "content": m.get("content", "")})
     if not msgs:
         raise ValueError("messages is required")
     max_new = int(body.get("max_tokens") or 512)
-    _, ids = CHAT.prompt_ids(msgs, _thinking_flag(body))
+    ids, pictures = _prompt_with_pictures(msgs, _thinking_flag(body))
     max_new = min(max_new, _room(len(ids)))
     keys = sampling_keys(body)
-    return ids, max_new, keys
+    return ids, max_new, keys, pictures
 
 
 def handle_messages(body, stream):
-    ids, max_new, keys = _messages_prompt(body)
+    ids, max_new, keys, pictures = _messages_prompt(body)
     if not stream:
-        out, finish, _ = ENGINE.generate(ids, max_new, keys, None)
+        out, finish, _ = ENGINE.generate(ids, max_new, keys, None, pictures)
         stop = {"stop": "end_turn", "length": "max_tokens"}.get(finish, "end_turn")
         mid = "strata-%d" % int(time.time() * 1000)
         return {"id": mid, "type": "message", "role": "assistant", "model": CHAT.name,
                 "content": [{"type": "text", "text": CHAT.decode(out)}], "stop_reason": stop,
                 "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": len(out)}}
-    return _stream_messages(ids, max_new, keys)
+    return _stream_messages(ids, max_new, keys, pictures)
 
 
-def _stream_messages(ids, max_new, keys):
+def _stream_messages(ids, max_new, keys, pictures=None):
     # a generator function: its value is yielded, never returned
     mid, model = "strata-%d" % int(time.time() * 1000), CHAT.name
 
@@ -455,7 +549,7 @@ def _stream_messages(ids, max_new, keys):
 
     def worker():
         try:
-            box.append(ENGINE.generate(ids, max_new, keys, on_token) + (None,))
+            box.append(ENGINE.generate(ids, max_new, keys, on_token, pictures) + (None,))
         except Exception as e:                                  # noqa: BLE001
             box.append((None, None, None, e))
 
@@ -570,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global CFG, ENGINE, CHAT
+    global CFG, ENGINE, CHAT, VISION
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(SRC / "engine/build-1070/strata-q36"))
     ap.add_argument("--model", default="/home/owner/llama.cpp/models/Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf")
@@ -581,20 +675,38 @@ def main():
     ap.add_argument("--cpu-threads", type=int, default=3)
     ap.add_argument("--engine-arg", action="append", default=[],
                     help="an extra strata-q36 argument (repeat); e.g. --engine-arg=--expert-vram --engine-arg=3.2")
+    ap.add_argument("--vision-exe", help="CPU picture reader executable")
+    ap.add_argument("--mmproj", help="Qwen3.6 picture encoder GGUF")
     ap.add_argument("--log", default="/tmp/q36-engine.log")
     CFG = ap.parse_args()
-    ENGINE = Engine(CFG.exe, CFG.model, CFG.ctx, CFG.chunk, CFG.cpu_threads, CFG.engine_arg, CFG.log)
-    CHAT = Chat(CFG.model, CFG.ctx)
-    srv = ThreadingHTTPServer((CFG.host, CFG.port), Handler)
-    print("[http] %s -> http://%s:%d/v1 (ctx %d, stop ids %s)"
-          % (CHAT.name, CFG.host, CFG.port, CFG.ctx, sorted(CHAT.stop_ids)), flush=True)
+    if bool(CFG.vision_exe) != bool(CFG.mmproj):
+        ap.error("--vision-exe and --mmproj must be provided together")
+    engine_args = list(CFG.engine_arg)
+    if CFG.vision_exe and "--vision" not in engine_args:
+        engine_args.append("--vision")
+    def terminate(_signum, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, terminate)
     try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        ENGINE = Engine(CFG.exe, CFG.model, CFG.ctx, CFG.chunk, CFG.cpu_threads, engine_args, CFG.log)
+        CHAT = Chat(CFG.model, CFG.ctx)
+        if CFG.vision_exe:
+            VISION = Vision({"exe": CFG.vision_exe, "mmproj": CFG.mmproj, "model": CFG.model,
+                             "threads": 4, "max_tokens": 300})
+        srv = ThreadingHTTPServer((CFG.host, CFG.port), Handler)
+        print("[http] %s -> http://%s:%d/v1 (ctx %d, stop ids %s)"
+              % (CHAT.name, CFG.host, CFG.port, CFG.ctx, sorted(CHAT.stop_ids)), flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
     finally:
-        ENGINE.stop()
-        srv.server_close()
+        if VISION:
+            VISION.shutdown()
+        if ENGINE:
+            ENGINE.stop()
 
 
 if __name__ == "__main__":
